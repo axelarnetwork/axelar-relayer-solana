@@ -540,7 +540,8 @@ impl<
 
     /// Verifies the signatures in one transaction and returns what it cost. A transaction
     /// is all or nothing, so if it fails (for example because an earlier attempt already
-    /// verified one of them) each signature is verified in a transaction of its own.
+    /// verified one of them) each signature is verified in a transaction of its own. The
+    /// cost then includes the fee of the failed transaction if it landed.
     async fn verify_signature_batch(
         &self,
         instructions: &[Instruction],
@@ -549,10 +550,26 @@ impl<
             return self.verify_signature(instruction).await;
         }
 
-        match self
-            .build_and_send_transaction(instructions, None, InstructionKind::VerifySignature)
+        let (transaction, _) = match self
+            .transaction_builder
+            .build(instructions, InstructionKind::VerifySignature)
             .await
         {
+            Ok(built) => built,
+            Err(e) => {
+                warn!(
+                    "Failed to build a transaction verifying {} signatures, verifying them separately: {}",
+                    instructions.len(),
+                    e
+                );
+                return self.verify_signatures_separately(instructions).await;
+            }
+        };
+        let batch_signature = transaction.get_signature().copied().ok_or_else(|| {
+            SolanaIncluderError::GenericError("Failed to get signature".to_string())
+        })?;
+
+        match self.client.send_transaction(transaction, None).await {
             Ok((signature, gas_cost)) => {
                 debug!(
                     "Transaction for verifying {} signatures successfully: {}. Cost: {:?}",
@@ -568,16 +585,51 @@ impl<
                     instructions.len(),
                     e
                 );
-                let mut verification_futures = instructions
-                    .iter()
-                    .map(|instruction| self.verify_signature(instruction))
-                    .collect::<FuturesUnordered<_>>();
+                let failed_batch_cost = self.landed_transaction_cost(&batch_signature).await;
+                let separate_cost = self.verify_signatures_separately(instructions).await?;
+                Ok(failed_batch_cost.saturating_add(separate_cost))
+            }
+        }
+    }
 
-                let mut total_cost = 0;
-                while let Some(cost) = verification_futures.next().await {
-                    total_cost += cost?;
-                }
-                Ok(total_cost)
+    /// Verifies each signature in a transaction of its own and returns what they cost in total.
+    async fn verify_signatures_separately(
+        &self,
+        instructions: &[Instruction],
+    ) -> Result<u64, SolanaIncluderError> {
+        let mut verification_futures = instructions
+            .iter()
+            .map(|instruction| self.verify_signature(instruction))
+            .collect::<FuturesUnordered<_>>();
+
+        let mut total_cost = 0;
+        while let Some(cost) = verification_futures.next().await {
+            total_cost += cost?;
+        }
+        Ok(total_cost)
+    }
+
+    /// What a transaction cost the fee payer if it landed, nothing if it did not. Sending
+    /// fails both for a transaction that never landed and for one that landed and failed,
+    /// and only the second one is charged its fee.
+    async fn landed_transaction_cost(&self, signature: &Signature) -> u64 {
+        let landed = matches!(
+            self.client.get_signature_status(signature).await,
+            Ok(Some(_))
+        );
+        if !landed {
+            return 0;
+        }
+
+        match self
+            .client
+            .get_transaction_cost_from_signature(signature)
+            .await
+        {
+            Ok(cost) => cost.unwrap_or(0),
+            Err(e) => {
+                warn!("Failed to get the cost of transaction {}: {}", signature, e);
+                0
             }
         }
     }
@@ -3108,6 +3160,11 @@ mod tests {
                 Ok(5_220)
             },
         );
+        // Simulation rejected the transaction with all six, so it never landed
+        mock_client
+            .expect_get_signature_status()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(None) }));
 
         let includer = create_test_includer(
             mock_client,
@@ -3126,6 +3183,77 @@ mod tests {
 
         assert_eq!(*sent.lock().unwrap(), vec![6, 1, 1, 1, 1, 1, 1]);
         assert_eq!(total_cost, 5 * 5_220);
+    }
+
+    #[tokio::test]
+    async fn test_verify_signatures_counts_the_fee_of_a_failed_transaction_that_landed() {
+        let (
+            mock_gmp_api,
+            keypair,
+            chain_name,
+            redis_conn,
+            mock_refunds_model,
+            mut mock_client,
+            mut transaction_builder,
+        ) = get_includer_fields();
+
+        // Another attempt verifies one of the six signatures after the transaction with all
+        // of them passed simulation, so it lands, fails and is charged its fee; sent on their
+        // own, that one is reported as verified and five land.
+        let mut sent_on_their_own = 0;
+        let sent = mock_verify_transactions(
+            &mut transaction_builder,
+            &mut mock_client,
+            move |signatures| {
+                if signatures > 1 {
+                    return Err(IncluderClientError::UnrecoverableTransactionError(
+                        TransactionError::InstructionError(
+                            0,
+                            solana_sdk::instruction::InstructionError::Custom(6006),
+                        ),
+                    ));
+                }
+                sent_on_their_own += 1;
+                if sent_on_their_own == 1 {
+                    return Err(IncluderClientError::SlotAlreadyVerifiedError(
+                        "Error Code: SlotAlreadyVerified".to_string(),
+                    ));
+                }
+                Ok(5_220)
+            },
+        );
+        mock_client
+            .expect_get_signature_status()
+            .times(1)
+            .returning(|_| {
+                Box::pin(async {
+                    Ok(Some(Err(IncluderClientError::GenericError(
+                        "custom program error: 0x1776".to_string(),
+                    ))))
+                })
+            });
+        mock_client
+            .expect_get_transaction_cost_from_signature()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(Some(6_320)) }));
+
+        let includer = create_test_includer(
+            mock_client,
+            keypair,
+            chain_name,
+            transaction_builder,
+            mock_gmp_api,
+            redis_conn,
+            mock_refunds_model,
+        );
+
+        let total_cost = includer
+            .verify_signatures(&execute_data_with_signatures(6, MERKLE_PROOF_LEN))
+            .await
+            .unwrap();
+
+        assert_eq!(*sent.lock().unwrap(), vec![6, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(total_cost, 6_320 + 5 * 5_220);
     }
 
     #[tokio::test]
@@ -3182,6 +3310,10 @@ mod tests {
         mock_verify_transactions(&mut transaction_builder, &mut mock_client, |_| {
             Err(IncluderClientError::GenericError("rejected".to_string()))
         });
+        mock_client
+            .expect_get_signature_status()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(None) }));
 
         let includer = create_test_includer(
             mock_client,
