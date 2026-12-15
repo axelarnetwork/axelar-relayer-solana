@@ -9,6 +9,7 @@ use relayer_core::{
     queue::{QueueItem, QueueTrait},
 };
 use serde_json::json;
+use solana_axelar_gateway::GatewayError;
 use solana_axelar_std::execute_data::{ExecuteData, MerklizedPayload, PayloadType};
 use solana_transaction_parser::gmp_types::{CannotExecuteMessageReason, Event};
 use std::str::FromStr;
@@ -334,6 +335,16 @@ pub fn is_slot_already_verified(s: &str) -> bool {
     Regex::new(pattern)
         .map(|re| re.is_match(s))
         .unwrap_or(false)
+}
+
+/// Whether a transaction failed with the gateway's `SlotAlreadyVerified` error. Custom error
+/// codes are per program, so this only holds for a transaction of gateway instructions.
+pub fn failed_with_slot_already_verified(transaction_error: &TransactionError) -> bool {
+    matches!(
+        transaction_error,
+        TransactionError::InstructionError(_, InstructionError::Custom(code))
+            if *code == u32::from(GatewayError::SlotAlreadyVerified)
+    )
 }
 
 pub fn check_if_error_includes_an_expected_account(
@@ -1108,6 +1119,31 @@ mod tests {
         assert!(!is_addr_in_use(
             full_message,
             "DifferentAddress1111111111111111111111111"
+        ));
+    }
+
+    #[test]
+    fn test_failed_with_slot_already_verified() {
+        // The number the deployed gateway reports: "Error Code: SlotAlreadyVerified. Error
+        // Number: 6006."
+        let already_verified = InstructionError::Custom(6006);
+        assert!(failed_with_slot_already_verified(
+            &TransactionError::InstructionError(0, already_verified.clone())
+        ));
+        // Any instruction of a transaction verifying several signatures
+        assert!(failed_with_slot_already_verified(
+            &TransactionError::InstructionError(5, already_verified)
+        ));
+
+        // SignatureVerificationFailed
+        assert!(!failed_with_slot_already_verified(
+            &TransactionError::InstructionError(0, InstructionError::Custom(6003))
+        ));
+        assert!(!failed_with_slot_already_verified(
+            &TransactionError::InstructionError(0, InstructionError::ComputationalBudgetExceeded)
+        ));
+        assert!(!failed_with_slot_already_verified(
+            &TransactionError::BlockhashNotFound
         ));
     }
 

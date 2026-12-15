@@ -336,8 +336,29 @@ pub fn create_includer_components_with_redis(
     payer: &Keypair,
     mock_redis: Option<MockRedisConnectionTrait>,
 ) -> IncluderComponents {
-    let includer_client = IncluderClient::new(rpc_url, CommitmentConfig::confirmed(), 3)
-        .expect("Failed to create includer client");
+    build_includer_components(rpc_url, payer, mock_redis, CommitmentConfig::confirmed())
+}
+
+/// Like `create_includer_components`, with the commitment at which the includer's client
+/// simulates and confirms transactions.
+#[cfg(test)]
+pub fn create_includer_components_with_commitment(
+    rpc_url: &str,
+    payer: &Keypair,
+    commitment: CommitmentConfig,
+) -> IncluderComponents {
+    build_includer_components(rpc_url, payer, None, commitment)
+}
+
+#[cfg(test)]
+fn build_includer_components(
+    rpc_url: &str,
+    payer: &Keypair,
+    mock_redis: Option<MockRedisConnectionTrait>,
+    commitment: CommitmentConfig,
+) -> IncluderComponents {
+    let includer_client =
+        IncluderClient::new(rpc_url, commitment, 3).expect("Failed to create includer client");
 
     let gas_calculator = GasCalculator::new(includer_client.clone());
 

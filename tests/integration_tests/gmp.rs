@@ -1,6 +1,7 @@
 //! GMP integration tests
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anchor_lang::{Discriminator, InstructionData, ToAccountMetas};
 use axelar_relayer_solana::includer::SolanaIncluder;
@@ -22,12 +23,13 @@ use solana_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
 use solana_client::rpc_config::RpcTransactionConfig;
 use solana_commitment_config::CommitmentConfig;
 use solana_sdk::hash::Hash;
-use solana_sdk::instruction::Instruction;
+use solana_sdk::instruction::{Instruction, InstructionError};
 use solana_sdk::message::v1::{self, TransactionConfig};
 use solana_sdk::message::{v0, VersionedMessage};
 use solana_sdk::native_token::LAMPORTS_PER_SOL;
+use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signer};
-use solana_sdk::transaction::{Transaction, VersionedTransaction};
+use solana_sdk::transaction::{Transaction, TransactionError, VersionedTransaction};
 use solana_transaction_parser::gmp_types::{CommonTaskFields, GatewayTxTask, GatewayTxTaskFields};
 use solana_transaction_parser::parser::TransactionParser;
 use solana_transaction_parser::redis::MockCostCacheTrait;
@@ -1589,6 +1591,35 @@ fn gateway_tx_task(task_id: &str, execute_data: &ExecuteData) -> GatewayTxTask {
     }
 }
 
+/// The signature verification session of `execute_data`, which approves messages.
+fn verification_session(execute_data: &ExecuteData) -> Pubkey {
+    solana_axelar_gateway::SignatureVerificationSessionData::find_pda(
+        &execute_data.payload_merkle_root,
+        PayloadType::ApproveMessages,
+        &execute_data.signing_verifier_set_merkle_root,
+    )
+    .0
+}
+
+/// Waits until `account` exists in finalized state.
+async fn wait_until_finalized(env: &TestEnvironment, account: &Pubkey) {
+    let finalized = async {
+        while env
+            .rpc_client
+            .get_account_with_commitment(account, CommitmentConfig::finalized())
+            .await
+            .expect("account in finalized state")
+            .value
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), finalized)
+        .await
+        .expect("account should be finalized");
+}
+
 /// A landed transaction that verified signatures.
 #[derive(Debug)]
 struct VerifyTransaction {
@@ -1603,11 +1634,7 @@ async fn verify_transactions(
     env: &TestEnvironment,
     execute_data: &ExecuteData,
 ) -> Vec<VerifyTransaction> {
-    let (session, _) = solana_axelar_gateway::SignatureVerificationSessionData::find_pda(
-        &execute_data.payload_merkle_root,
-        PayloadType::ApproveMessages,
-        &execute_data.signing_verifier_set_merkle_root,
-    );
+    let session = verification_session(execute_data);
     let statuses = env
         .rpc_client
         .get_signatures_for_address_with_config(
@@ -1781,5 +1808,101 @@ async fn test_approve_message_verifies_signatures_separately_after_a_partial_att
 
     // The includer's idle RPC connections would hold up the validator's shutdown
     drop(includer);
+    env.cleanup().await;
+}
+
+/// Test that a gateway task succeeds, and reports what it paid, when it sends a signature
+/// that an earlier attempt verified but the node's simulation does not know about yet: the
+/// transaction lands and fails on-chain as already verified. A client at `finalized`
+/// commitment simulates on state about 32 slots old, which makes that happen every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_approve_message_when_an_already_verified_signature_fails_on_chain() {
+    let env = TestEnvironment::with_verifier_set(2, 1, 1).await;
+
+    let message_id = "test-already-verified-on-chain-001";
+    let execute_data = execute_data_for_message(&env, message_id, 1);
+
+    let includer_at = |commitment: CommitmentConfig| {
+        let components =
+            create_includer_components_with_commitment(&env.rpc_url, &env.payer, commitment);
+        let (mock_redis, message_costs) = create_recording_mock_redis();
+        let includer = SolanaIncluder::new(
+            Arc::new(components.includer_client),
+            components.keypair,
+            "solana-devnet".to_string(),
+            components.transaction_builder,
+            Arc::new(create_mock_gmp_api_for_execute()),
+            mock_redis,
+            Arc::new(MockRefundsModel::new()),
+        );
+        (includer, message_costs)
+    };
+    let (earlier_includer, _) = includer_at(CommitmentConfig::confirmed());
+    let (includer, message_costs) = includer_at(CommitmentConfig::finalized());
+
+    // The session is created and finalized before any signature is verified in it
+    let mut session_only = execute_data.clone();
+    session_only.signing_verifier_set_leaves.clear();
+    session_only.payload_items = MerklizedPayload::NewMessages { messages: vec![] };
+    earlier_includer
+        .handle_gateway_tx_task(gateway_tx_task("test-session-task", &session_only))
+        .await
+        .expect("session should be created");
+    let session = verification_session(&execute_data);
+    wait_until_finalized(&env, &session).await;
+
+    // The earlier attempt verifies the signature, which finalized state does not show yet
+    let mut earlier_attempt = execute_data.clone();
+    earlier_attempt.payload_items = MerklizedPayload::NewMessages { messages: vec![] };
+    earlier_includer
+        .handle_gateway_tx_task(gateway_tx_task(
+            "test-earlier-attempt-task",
+            &earlier_attempt,
+        ))
+        .await
+        .expect("earlier attempt should succeed");
+
+    let payer = env.payer.pubkey();
+    let balance_before = env.rpc_client.get_balance(&payer).await.expect("balance");
+    includer
+        .handle_gateway_tx_task(gateway_tx_task("test-retried-task", &execute_data))
+        .await
+        .expect("gateway task should succeed");
+    let balance_after = env.rpc_client.get_balance(&payer).await.expect("balance");
+
+    // The retried task's verify transaction landed and failed as already verified
+    let failed_on_chain: Vec<TransactionError> = env
+        .rpc_client
+        .get_signatures_for_address_with_config(
+            &session,
+            GetConfirmedSignaturesForAddress2Config {
+                commitment: Some(CommitmentConfig::confirmed()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("signatures of the session")
+        .into_iter()
+        .filter_map(|status| status.err)
+        .map(TransactionError::from)
+        .collect();
+    assert_eq!(
+        failed_on_chain,
+        vec![TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(6006)
+        )]
+    );
+
+    // The message is approved and charged what the retried task paid, the fee of the
+    // failed transaction included
+    assert_eq!(
+        message_costs.lock().unwrap().get(message_id).copied(),
+        Some(balance_before - balance_after)
+    );
+
+    // The includers' idle RPC connections would hold up the validator's shutdown
+    drop(includer);
+    drop(earlier_includer);
     env.cleanup().await;
 }

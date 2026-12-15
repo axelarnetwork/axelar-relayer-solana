@@ -7,9 +7,13 @@ use crate::models::refunds::RefundsModel;
 use crate::redis::RedisConnectionTrait;
 use crate::refund_manager::SolanaRefundManager;
 use crate::transaction_builder::{TransactionBuilder, TransactionBuilderTrait};
+use crate::transaction_type::SolanaTransactionType;
 #[cfg(not(feature = "devnet-amplifier"))]
 use crate::utils::not_enough_gas_event;
-use crate::utils::{get_gas_service_event_authority_pda, get_gateway_event_authority_pda};
+use crate::utils::{
+    failed_with_slot_already_verified, get_gas_service_event_authority_pda,
+    get_gateway_event_authority_pda,
+};
 use anchor_lang::{InstructionData, ToAccountMetas};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -550,10 +554,7 @@ impl<
             return self.verify_signature(instruction).await;
         }
 
-        let (transaction, _) = match self
-            .transaction_builder
-            .build(instructions, InstructionKind::VerifySignature)
-            .await
+        let (transaction, batch_signature) = match self.build_verify_transaction(instructions).await
         {
             Ok(built) => built,
             Err(e) => {
@@ -565,9 +566,6 @@ impl<
                 return self.verify_signatures_separately(instructions).await;
             }
         };
-        let batch_signature = transaction.get_signature().copied().ok_or_else(|| {
-            SolanaIncluderError::GenericError("Failed to get signature".to_string())
-        })?;
 
         match self.client.send_transaction(transaction, None).await {
             Ok((signature, gas_cost)) => {
@@ -585,11 +583,30 @@ impl<
                     instructions.len(),
                     e
                 );
-                let failed_batch_cost = self.landed_transaction_cost(&batch_signature).await;
                 let separate_cost = self.verify_signatures_separately(instructions).await?;
+                // Looked up last: a transaction whose outcome was unknown when sending it
+                // failed can still land while its signatures are verified separately.
+                let failed_batch_cost = self.landed_transaction_cost(&batch_signature).await;
                 Ok(failed_batch_cost.saturating_add(separate_cost))
             }
         }
+    }
+
+    /// Builds a transaction verifying the signatures, and returns it with its own signature.
+    async fn build_verify_transaction(
+        &self,
+        instructions: &[Instruction],
+    ) -> Result<(SolanaTransactionType, Signature), SolanaIncluderError> {
+        let (transaction, _) = self
+            .transaction_builder
+            .build(instructions, InstructionKind::VerifySignature)
+            .await
+            .map_err(|e| SolanaIncluderError::GenericError(e.to_string()))?;
+        let signature = transaction.get_signature().copied().ok_or_else(|| {
+            SolanaIncluderError::GenericError("Failed to get signature".to_string())
+        })?;
+
+        Ok((transaction, signature))
     }
 
     /// Verifies each signature in a transaction of its own and returns what they cost in total.
@@ -634,20 +651,19 @@ impl<
         }
     }
 
-    /// Verifies one signature in a transaction of its own and returns what it cost, which
-    /// is nothing if the signature was already verified.
+    /// Verifies one signature in a transaction of its own and returns what it cost. A
+    /// signature that is already verified counts as verified, whether the node rejects the
+    /// transaction in simulation (which costs nothing) or it lands and fails on-chain (which
+    /// costs its fee).
     async fn verify_signature(
         &self,
         instruction: &Instruction,
     ) -> Result<u64, SolanaIncluderError> {
-        match self
-            .build_and_send_transaction(
-                std::slice::from_ref(instruction),
-                None,
-                InstructionKind::VerifySignature,
-            )
-            .await
-        {
+        let (transaction, transaction_signature) = self
+            .build_verify_transaction(std::slice::from_ref(instruction))
+            .await?;
+
+        match self.client.send_transaction(transaction, None).await {
             Ok((signature, gas_cost)) => {
                 debug!(
                     "Transaction for verifying signature successfully: {}. Cost: {:?}",
@@ -655,11 +671,20 @@ impl<
                 );
                 Ok(gas_cost.unwrap_or(0))
             }
-            Err(SolanaIncluderError::SlotAlreadyVerifiedError(e)) => {
+            Err(IncluderClientError::SlotAlreadyVerifiedError(e)) => {
                 debug!("Signature already verified: {}", e);
                 Ok(0)
             }
-            Err(e) => Err(e),
+            Err(IncluderClientError::UnrecoverableTransactionError(e))
+                if failed_with_slot_already_verified(&e) =>
+            {
+                debug!(
+                    "Signature already verified, transaction {} failed with: {}",
+                    transaction_signature, e
+                );
+                Ok(self.landed_transaction_cost(&transaction_signature).await)
+            }
+            Err(e) => Err(SolanaIncluderError::GenericError(e.to_string())),
         }
     }
 
@@ -1191,7 +1216,6 @@ mod tests {
     use crate::models::refunds::MockRefundsModel;
     use crate::redis::MockRedisConnectionTrait;
     use crate::transaction_builder::MockTransactionBuilderTrait;
-    use crate::transaction_type::SolanaTransactionType;
     use crate::utils::create_transaction;
     use base64::prelude::BASE64_STANDARD;
 
@@ -1201,7 +1225,7 @@ mod tests {
         MerklizedMessage, MessageLeaf, PublicKey, SigningVerifierSetInfo, VerifierSetLeaf,
     };
     use solana_sdk::hash::Hash;
-    use solana_sdk::instruction::AccountMeta;
+    use solana_sdk::instruction::{AccountMeta, InstructionError};
     use solana_sdk::pubkey::Pubkey;
     use solana_sdk::transaction::{Transaction, TransactionError};
     use solana_transaction_parser::gmp_types::{
@@ -1210,7 +1234,7 @@ mod tests {
     };
     use solana_transaction_parser::gmp_types::{GatewayTxTaskFields, RefundTaskFields};
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     impl Clone for MockIncluderClientTrait {
@@ -3091,6 +3115,15 @@ mod tests {
         sent
     }
 
+    /// What the client reports for a transaction that lands and fails on-chain because a
+    /// signature in it is already verified (gateway error 6006, `SlotAlreadyVerified`).
+    fn failed_on_chain_as_already_verified() -> IncluderClientError {
+        IncluderClientError::UnrecoverableTransactionError(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(6006),
+        ))
+    }
+
     #[tokio::test]
     async fn test_verify_signatures_sends_six_signatures_per_transaction() {
         let (
@@ -3206,12 +3239,7 @@ mod tests {
             &mut mock_client,
             move |signatures| {
                 if signatures > 1 {
-                    return Err(IncluderClientError::UnrecoverableTransactionError(
-                        TransactionError::InstructionError(
-                            0,
-                            solana_sdk::instruction::InstructionError::Custom(6006),
-                        ),
-                    ));
+                    return Err(failed_on_chain_as_already_verified());
                 }
                 sent_on_their_own += 1;
                 if sent_on_their_own == 1 {
@@ -3254,6 +3282,157 @@ mod tests {
 
         assert_eq!(*sent.lock().unwrap(), vec![6, 1, 1, 1, 1, 1, 1]);
         assert_eq!(total_cost, 6_320 + 5 * 5_220);
+    }
+
+    #[tokio::test]
+    async fn test_verify_signatures_accepts_a_signature_that_fails_on_chain_as_already_verified() {
+        let (
+            mock_gmp_api,
+            keypair,
+            chain_name,
+            redis_conn,
+            mock_refunds_model,
+            mut mock_client,
+            mut transaction_builder,
+        ) = get_includer_fields();
+
+        // An earlier attempt verified the signature, but the node's simulation does not know
+        // yet: the transaction lands, fails and is charged its fee.
+        let sent = mock_verify_transactions(&mut transaction_builder, &mut mock_client, |_| {
+            Err(failed_on_chain_as_already_verified())
+        });
+        mock_client
+            .expect_get_signature_status()
+            .times(1)
+            .returning(|_| {
+                Box::pin(async {
+                    Ok(Some(Err(IncluderClientError::GenericError(
+                        "custom program error: 0x1776".to_string(),
+                    ))))
+                })
+            });
+        mock_client
+            .expect_get_transaction_cost_from_signature()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(Some(5_220)) }));
+
+        let includer = create_test_includer(
+            mock_client,
+            keypair,
+            chain_name,
+            transaction_builder,
+            mock_gmp_api,
+            redis_conn,
+            mock_refunds_model,
+        );
+
+        let total_cost = includer
+            .verify_signatures(&execute_data_with_signatures(1, MERKLE_PROOF_LEN))
+            .await
+            .unwrap();
+
+        assert_eq!(*sent.lock().unwrap(), vec![1]);
+        assert_eq!(total_cost, 5_220);
+    }
+
+    #[tokio::test]
+    async fn test_verify_signatures_fails_when_a_signature_fails_on_chain_for_another_reason() {
+        let (
+            mock_gmp_api,
+            keypair,
+            chain_name,
+            redis_conn,
+            mock_refunds_model,
+            mut mock_client,
+            mut transaction_builder,
+        ) = get_includer_fields();
+
+        // Gateway error 6003, `SignatureVerificationFailed`: the signature is not verified
+        mock_verify_transactions(&mut transaction_builder, &mut mock_client, |_| {
+            Err(IncluderClientError::UnrecoverableTransactionError(
+                TransactionError::InstructionError(0, InstructionError::Custom(6003)),
+            ))
+        });
+
+        let includer = create_test_includer(
+            mock_client,
+            keypair,
+            chain_name,
+            transaction_builder,
+            mock_gmp_api,
+            redis_conn,
+            mock_refunds_model,
+        );
+
+        let result = includer
+            .verify_signatures(&execute_data_with_signatures(1, MERKLE_PROOF_LEN))
+            .await;
+
+        assert!(matches!(result, Err(SolanaIncluderError::GenericError(_))));
+    }
+
+    #[tokio::test]
+    async fn test_verify_signatures_succeeds_when_the_failed_transaction_lands_during_the_fallback()
+    {
+        let (
+            mock_gmp_api,
+            keypair,
+            chain_name,
+            redis_conn,
+            mock_refunds_model,
+            mut mock_client,
+            mut transaction_builder,
+        ) = get_includer_fields();
+
+        // Sending the transaction with all six signatures fails with its outcome unknown. It
+        // lands while the signatures are sent on their own, so each of those lands and fails
+        // as already verified.
+        let batch_landed = Arc::new(AtomicBool::new(false));
+        let landed = Arc::clone(&batch_landed);
+        let sent = mock_verify_transactions(
+            &mut transaction_builder,
+            &mut mock_client,
+            move |signatures| {
+                if signatures > 1 {
+                    return Err(IncluderClientError::MaxRetriesExceededError(
+                        "unable to confirm transaction".to_string(),
+                    ));
+                }
+                landed.store(true, Ordering::SeqCst);
+                Err(failed_on_chain_as_already_verified())
+            },
+        );
+        mock_client
+            .expect_get_signature_status()
+            .times(7)
+            .returning(move |_| {
+                let status: Option<Result<(), IncluderClientError>> =
+                    batch_landed.load(Ordering::SeqCst).then_some(Ok(()));
+                Box::pin(async move { Ok(status) })
+            });
+        mock_client
+            .expect_get_transaction_cost_from_signature()
+            .times(7)
+            .returning(|_| Box::pin(async { Ok(Some(5_000)) }));
+
+        let includer = create_test_includer(
+            mock_client,
+            keypair,
+            chain_name,
+            transaction_builder,
+            mock_gmp_api,
+            redis_conn,
+            mock_refunds_model,
+        );
+
+        let total_cost = includer
+            .verify_signatures(&execute_data_with_signatures(6, MERKLE_PROOF_LEN))
+            .await
+            .unwrap();
+
+        assert_eq!(*sent.lock().unwrap(), vec![6, 1, 1, 1, 1, 1, 1]);
+        // All seven transactions landed and were charged
+        assert_eq!(total_cost, 7 * 5_000);
     }
 
     #[tokio::test]
@@ -3310,10 +3489,6 @@ mod tests {
         mock_verify_transactions(&mut transaction_builder, &mut mock_client, |_| {
             Err(IncluderClientError::GenericError("rejected".to_string()))
         });
-        mock_client
-            .expect_get_signature_status()
-            .times(1)
-            .returning(|_| Box::pin(async { Ok(None) }));
 
         let includer = create_test_includer(
             mock_client,
