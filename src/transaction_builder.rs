@@ -229,11 +229,14 @@ impl<GE: GasCalculatorTrait, IC: IncluderClientTrait, R: RedisConnectionTrait + 
 
         // Compute the actual compute budget required for the transaction.
         // For hardcoded kinds (init/verify) `proto_transaction` is unused inside `compute_budget`.
+        // Capped at the protocol limit: a node lowers a higher limit to it, but still charges
+        // the priority fee the transaction states.
         let compute_budget = self
             .gas_calculator
             .compute_budget(proto_transaction, kind)
             .await
-            .map_err(|e| TransactionBuilderError::ClientError(e.to_string()))?;
+            .map_err(|e| TransactionBuilderError::ClientError(e.to_string()))?
+            .min(MAX_COMPUTE_UNIT_LIMIT);
 
         // Create the final transaction with the actual compute budget
         let final_transaction = create_transaction(
@@ -856,6 +859,60 @@ mod tests {
         assert_eq!(message.config.priority_fee, Some(10_000));
         // one signature + the priority fee
         assert_eq!(cost, 15_000);
+    }
+
+    #[tokio::test]
+    async fn test_transaction_builder_build_caps_compute_budget_at_protocol_limit() {
+        let keypair = Arc::new(Keypair::new());
+        let mut mock_gas = MockGasCalculatorTrait::new();
+        let mut mock_client = MockIncluderClientTrait::new();
+        let mut mock_redis = MockRedisConnectionTrait::new();
+
+        let user_ix = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[4, 5, 6],
+            vec![AccountMeta::new(keypair.pubkey(), true)],
+        );
+
+        mock_redis
+            .expect_get_cu_price()
+            .times(1)
+            .returning(|| Ok(Some(10_000u64)));
+
+        // A simulation at the protocol limit plus the 25% margin.
+        mock_gas
+            .expect_compute_budget()
+            .times(1)
+            .returning(|_, _| Ok(1_750_000u64));
+
+        mock_client
+            .expect_get_latest_blockhash()
+            .times(1)
+            .returning(|| Box::pin(async { Ok(Hash::new_unique()) }));
+
+        let builder = TransactionBuilder::new(
+            Arc::clone(&keypair),
+            mock_gas,
+            Arc::new(mock_client),
+            mock_redis,
+        );
+
+        let (tx, cost) = builder
+            .build(std::slice::from_ref(&user_ix), InstructionKind::Execute)
+            .await
+            .expect("build should succeed");
+
+        let SolanaTransactionType::Versioned(tx) = tx else {
+            panic!("expected a versioned transaction");
+        };
+        let VersionedMessage::V1(message) = tx.message else {
+            panic!("expected a v1 message");
+        };
+        assert_eq!(message.config.compute_unit_limit, Some(1_400_000));
+        // 10_000 micro-lamports per unit * 1_400_000 units
+        assert_eq!(message.config.priority_fee, Some(14_000));
+        // one signature + the priority fee
+        assert_eq!(cost, 19_000);
     }
 
     #[tokio::test]
